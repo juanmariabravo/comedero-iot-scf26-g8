@@ -13,7 +13,7 @@ scf26-g8-comedero-iot/
 │   ├── esp32-console.ino      # Firmware HMI (LCD, botón FEED, zumbador)
 │   ├── diagram.json           # Esquema Wokwi de la Consola
 │   └── libraries.txt
-├── plataforma/
+├── plataformas/
 │   ├── emqx_acl_ejemplo.txt   # Reglas de autorización y topics usados
 │   └── blynk_template_info.md # Resumen de Datastreams V0-V4 y eventos
 └── docs/
