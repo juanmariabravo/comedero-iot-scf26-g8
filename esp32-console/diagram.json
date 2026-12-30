@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "author": "SCF26-G8",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 60,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-lcd1602",
+      "id": "lcd1",
+      "top": 40,
+      "left": 195,
+      "attrs": {
+        "pins": "i2c",
+        "i2cAddress": "0x27"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnFeed",
+      "top": 175,
+      "left": -155,
+      "attrs": {
+        "color": "green",
+        "label": "FEED",
+        "key": "F"
+      }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "buzzer1",
+      "top": 25,
+      "left": -155,
+      "attrs": {
+        "volume": "0.2"
+      }
+    }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:21", "lcd1:SDA", "green", [ "h55", "v-16" ] ],
+    [ "esp:22", "lcd1:SCL", "yellow", [ "h45", "v18" ] ],
+    [ "esp:5V", "lcd1:VCC", "red", [ "h-25", "v25", "h200", "v-175" ] ],
+    [ "esp:GND.2", "lcd1:GND", "black", [ "h65", "v5" ] ],
+    [ "esp:27", "btnFeed:1.r", "blue", [ "h-45", "v25" ] ],
+    [ "esp:GND.1", "btnFeed:2.r", "black", [ "h-45", "v15" ] ],
+    [ "esp:26", "buzzer1:2", "orange", [ "h-60", "v-45" ] ],
+    [ "esp:GND.1", "buzzer1:1", "black", [ "h-75", "v-90" ] ]
+  ],
+  "dependencies": {}
+}
