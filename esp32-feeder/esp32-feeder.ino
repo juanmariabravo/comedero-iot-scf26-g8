@@ -19,6 +19,7 @@ constexpr int           UMBRAL_VACIO_PCT = 15;
 constexpr int           DURACION_MAX_S   = 8;
 constexpr unsigned long TTL_MAX_S        = 15;
 constexpr unsigned long TX_TELEMETRY_MS  = 60000UL;
+constexpr unsigned long MQTT_RETRY_MS    = 5000UL;
 constexpr size_t        ALERT_QUEUE_CAP  = 16;
 
 // Activa a true solo si en pruebas rápidas de Wokwi no quieres validar el CA aún
@@ -63,14 +64,17 @@ Servo             servoDosificador;
 WiFiClientSecure  tlsEmqx;
 MQTTClient        mqttEmqx(512);
 
-QueueHandle_t     cmdQueue     = nullptr;
-SemaphoreHandle_t stateMutex   = nullptr;
+QueueHandle_t     cmdQueue       = nullptr;
+SemaphoreHandle_t stateMutex     = nullptr;
 TaskHandle_t      taskFsmHandle  = nullptr;
 TaskHandle_t      taskMqttHandle = nullptr;
 
 SharedStatus      gStatus = {100, STATE_BOOT_SAFE, "NONE", "", false, false, {}};
 AlertItem         ringAlerts[ALERT_QUEUE_CAP];
 size_t            ringHead = 0, ringTail = 0, ringCount = 0;
+
+unsigned long     gLastMqttAttemptMs = 0UL;
+bool              gWasMqttConnected  = false;
 
 static const char* stateToStr(FeederState s) {
   switch (s) {
@@ -121,7 +125,10 @@ static void onMqttMessage(String& topic, String& payload) {
   if (topic != TOPIC_CMD) return;
 
   JsonDocument doc;
-  if (deserializeJson(doc, payload) != DeserializationError::Ok) return;
+  if (deserializeJson(doc, payload) != DeserializationError::Ok) {
+    Serial.println("[CMD] JSON invalido recibido.");
+    return;
+  }
 
   const char* accion = doc["accion"] | "";
   if (strcmp(accion, "FEED") != 0) return;
@@ -133,12 +140,17 @@ static void onMqttMessage(String& topic, String& payload) {
   cmd.received_ms = millis();
 
   if (cmd.cmd_id[0] != '\0' && cmdQueue != nullptr) {
+    Serial.printf("[CMD] Encolado FEED cmd_id=%s dur=%ds ttl=%lus\n",
+                  cmd.cmd_id, cmd.duracion_s, cmd.ttl_s);
     xQueueSend(cmdQueue, &cmd, 0);
   }
 }
 
 static void ensureMqttConnected() {
-  if (hasPlaceholderPrefix(EMQX_HOST) || hasPlaceholderPrefix(EMQX_USER) || hasPlaceholderPrefix(EMQX_PASS)) {
+  if (hasPlaceholderPrefix(EMQX_HOST) ||
+      hasPlaceholderPrefix(EMQX_USER) ||
+      hasPlaceholderPrefix(EMQX_PASS) ||
+      hasPlaceholderPrefix(EMQX_CLIENT_ID)) {
     static bool warned = false;
     if (!warned) {
       Serial.println("[MQTT] Configura valores reales en config.h (actualmente hay PLACEHOLDER_*).");
@@ -148,13 +160,27 @@ static void ensureMqttConnected() {
   }
 
   if (WiFi.status() != WL_CONNECTED) {
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    if (strcmp(WIFI_SSID, "Wokwi-GUEST") == 0 &&
+        (WIFI_PASS[0] == '\0' || hasPlaceholderPrefix(WIFI_PASS))) {
+      WiFi.begin(WIFI_SSID, "", 6);
+    } else {
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < 10000UL) {
       vTaskDelay(pdMS_TO_TICKS(250));
     }
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("[WIFI] Conectado. IP=%s\n", WiFi.localIP().toString().c_str());
+    }
   }
   if (WiFi.status() != WL_CONNECTED || mqttEmqx.connected()) return;
+
+  unsigned long now = millis();
+  if (gLastMqttAttemptMs != 0 && (now - gLastMqttAttemptMs < MQTT_RETRY_MS)) {
+    return;
+  }
+  gLastMqttAttemptMs = now;
 
   if (ALLOW_INSECURE_TLS_FOR_SIM || strstr(EMQX_ROOT_CA, "PLACEHOLDER_") != nullptr) {
     tlsEmqx.setInsecure();
@@ -165,9 +191,15 @@ static void ensureMqttConnected() {
   mqttEmqx.setWill(TOPIC_STATUS, "{\"online\":false,\"motivo\":\"LWT_TIMEOUT\"}", true, 1);
 
   if (mqttEmqx.connect(EMQX_CLIENT_ID, EMQX_USER, EMQX_PASS)) {
-    Serial.println("[MQTT] Conectado a EMQX Cloud Serverless.");
-    mqttEmqx.publish(TOPIC_STATUS, "{\"online\":true}", true, 1);
-    mqttEmqx.subscribe(TOPIC_CMD, 1);
+    Serial.printf("[MQTT] Conectado a EMQX Cloud Serverless como %s.\n", EMQX_CLIENT_ID);
+    bool okStatus = mqttEmqx.publish(TOPIC_STATUS, "{\"online\":true}", true, 1);
+    bool okSub    = mqttEmqx.subscribe(TOPIC_CMD, 1);
+    Serial.printf("[MQTT] online_pub=%d cmd_sub=%d lastError=%d\n",
+                  okStatus, okSub, mqttEmqx.lastError());
+    gWasMqttConnected = true;
+  } else {
+    Serial.printf("[MQTT] Fallo connect (lastError=%d, returnCode=%d)\n",
+                  mqttEmqx.lastError(), mqttEmqx.returnCode());
   }
 }
 
@@ -224,6 +256,15 @@ void taskControlFSM(void* pvParameters) {
     xSemaphoreTake(stateMutex, portMAX_DELAY);
     gStatus.tolva_pct = pct;
 
+    // Recuperación automática de SIN_PIENSO al reponer la tolva (>= 15%)
+    if (gStatus.state == STATE_LOW_HOPPER && pct >= UMBRAL_VACIO_PCT) {
+      gStatus.state = STATE_IDLE;
+      strlcpy(gStatus.ultima_disp, "NONE", sizeof(gStatus.ultima_disp));
+      gStatus.telemetry_dirty = true;
+      Serial.printf("[FSM] Tolva repuesta (%d%% >= %d%%), volviendo a ESPERA.\n",
+                    pct, UMBRAL_VACIO_PCT);
+    }
+
     if (hasCmd) {
       unsigned long age_s = (millis() - cmd.received_ms) / 1000UL;
       bool isDuplicate = (strcmp(cmd.cmd_id, gStatus.last_cmd_id) == 0);
@@ -232,9 +273,12 @@ void taskControlFSM(void* pvParameters) {
       if (isDuplicate) {
         strlcpy(gStatus.ultima_disp, "DUPLICADA_IGNORADA", sizeof(gStatus.ultima_disp));
         gStatus.telemetry_dirty = true;
+        Serial.printf("[FSM] Orden duplicada ignorada (%s).\n", cmd.cmd_id);
       } else if (isExpired) {
         strlcpy(gStatus.ultima_disp, "RECHAZADA_CADUCADA", sizeof(gStatus.ultima_disp));
+        strlcpy(gStatus.last_cmd_id, cmd.cmd_id, sizeof(gStatus.last_cmd_id));
         gStatus.telemetry_dirty = true;
+        Serial.printf("[FSM] Orden caducada rechazada (%s).\n", cmd.cmd_id);
       } else if (pct < UMBRAL_VACIO_PCT) {
         gStatus.state = STATE_LOW_HOPPER;
         strlcpy(gStatus.ultima_disp, "RECHAZADA_SIN_PIENSO", sizeof(gStatus.ultima_disp));
@@ -242,9 +286,12 @@ void taskControlFSM(void* pvParameters) {
         gStatus.pending_alert = {"SIN_PIENSO", "ALTA", pct, "Tolva por debajo del 15%", millis() / 1000UL, true};
         gStatus.alert_dirty = true;
         gStatus.telemetry_dirty = true;
+        Serial.printf("[FSM] Rechazada SIN_PIENSO (tolva=%d%%).\n", pct);
       } else if (gStatus.state == STATE_JAM) {
         strlcpy(gStatus.ultima_disp, "RECHAZADA_ATASCO", sizeof(gStatus.ultima_disp));
+        strlcpy(gStatus.last_cmd_id, cmd.cmd_id, sizeof(gStatus.last_cmd_id));
         gStatus.telemetry_dirty = true;
+        Serial.printf("[FSM] Rechazada por enclavamiento ATASCO (%s).\n", cmd.cmd_id);
       } else {
         int dur = cmd.duracion_s;
         if (dur < 1) dur = 1;
@@ -255,12 +302,21 @@ void taskControlFSM(void* pvParameters) {
         strlcpy(gStatus.ultima_disp, "EN_CURSO", sizeof(gStatus.ultima_disp));
         strlcpy(gStatus.last_cmd_id, cmd.cmd_id, sizeof(gStatus.last_cmd_id));
         gStatus.telemetry_dirty = true;
+        Serial.printf("[FSM] Dispensando %ds (tolva inicial=%d%%, cmd_id=%s).\n",
+                      dur, initialPct, cmd.cmd_id);
         xSemaphoreGive(stateMutex);
 
         servoDosificador.write(90);
         vTaskDelay(pdMS_TO_TICKS(static_cast<unsigned long>(dur) * 1000UL));
         servoDosificador.write(0);
 
+        // Fase explícita de verificación (bucle cerrado con HC-SR04)
+        xSemaphoreTake(stateMutex, portMAX_DELAY);
+        gStatus.state = STATE_VERIFYING;
+        gStatus.telemetry_dirty = true;
+        xSemaphoreGive(stateMutex);
+
+        vTaskDelay(pdMS_TO_TICKS(300));
         int afterPct = static_cast<int>(lroundf(readFilteredHopperPct()));
 
         xSemaphoreTake(stateMutex, portMAX_DELAY);
@@ -268,11 +324,13 @@ void taskControlFSM(void* pvParameters) {
         if (afterPct < initialPct) {
           gStatus.state = STATE_IDLE;
           strlcpy(gStatus.ultima_disp, "OK", sizeof(gStatus.ultima_disp));
+          Serial.printf("[FSM] Dispensacion OK (%d%% -> %d%%).\n", initialPct, afterPct);
         } else {
           gStatus.state = STATE_JAM;
           strlcpy(gStatus.ultima_disp, "RECHAZADA_ATASCO", sizeof(gStatus.ultima_disp));
           gStatus.pending_alert = {"ATASCO", "CRITICA", afterPct, "Sin descenso tras dispensar", millis() / 1000UL, true};
           gStatus.alert_dirty = true;
+          Serial.printf("[FSM] ATASCO detectado (%d%% -> %d%%).\n", initialPct, afterPct);
         }
         gStatus.telemetry_dirty = true;
       }
@@ -284,13 +342,19 @@ void taskControlFSM(void* pvParameters) {
     }
     xSemaphoreGive(stateMutex);
 
-    vTaskDelay(pdMS_TO_TICKS(250));
+    // 500 ms reduce carga de pulseIn() en Wokwi (mejor velocidad de simulación)
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 }
 
 void taskMqttComms(void* pvParameters) {
   (void)pvParameters;
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+
   mqttEmqx.begin(EMQX_HOST, EMQX_PORT, tlsEmqx);
+  // keepAlive=60s (tolerante a Wokwi), cleanSession=true, timeout=5000ms (TLS/QoS 1)
+  mqttEmqx.setOptions(60, true, 5000);
   mqttEmqx.onMessage(onMqttMessage);
 
   for (;;) {
@@ -319,6 +383,11 @@ void taskMqttComms(void* pvParameters) {
         publishTelemetrySnapshot(snap);
       }
     } else {
+      if (gWasMqttConnected) {
+        gWasMqttConnected = false;
+        Serial.printf("[MQTT] Desconectado (lastError=%d, returnCode=%d)\n",
+                      mqttEmqx.lastError(), mqttEmqx.returnCode());
+      }
       xSemaphoreTake(stateMutex, portMAX_DELAY);
       if (gStatus.alert_dirty && gStatus.pending_alert.used) {
         enqueueAlertRam(gStatus.pending_alert);
@@ -328,12 +397,13 @@ void taskMqttComms(void* pvParameters) {
       xSemaphoreGive(stateMutex);
     }
 
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
 
 void setup() {
   Serial.begin(115200);
+  Serial.println("\n=== Iniciando ESP32-Feeder (Control + FreeRTOS) ===");
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
 
