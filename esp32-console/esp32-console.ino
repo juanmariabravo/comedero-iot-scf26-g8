@@ -752,14 +752,18 @@ void setup() {
 }
 
 void loop() {
-  ensureNetworkAndMqtt();
-
   if (mqttEmqx.connected()) {
     mqttEmqx.loop();
-  } else if (gWasMqttConnected) {
-    gWasMqttConnected = false;
-    Serial.printf("[MQTT] Desconectado (lastError=%d, returnCode=%d)\n",
-                  mqttEmqx.lastError(), mqttEmqx.returnCode());
+  }
+
+  if (!mqttEmqx.connected()) {
+    if (gWasMqttConnected) {
+      gWasMqttConnected = false;
+      Serial.printf("[MQTT] Desconectado (lastError=%d, returnCode=%d, uptime=%lus)\n",
+                    mqttEmqx.lastError(), mqttEmqx.returnCode(), millis() / 1000UL);
+      tlsEmqx.stop();
+    }
+    ensureNetworkAndMqtt();
   }
 
   updateFeedButton();

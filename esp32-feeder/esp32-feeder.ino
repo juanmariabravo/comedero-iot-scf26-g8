@@ -358,10 +358,11 @@ void taskMqttComms(void* pvParameters) {
   mqttEmqx.onMessage(onMqttMessage);
 
   for (;;) {
-    ensureMqttConnected();
     if (mqttEmqx.connected()) {
       mqttEmqx.loop();
+    }
 
+    if (mqttEmqx.connected()) {
       SharedStatus snap{};
       bool sendTel = false;
 
@@ -385,8 +386,9 @@ void taskMqttComms(void* pvParameters) {
     } else {
       if (gWasMqttConnected) {
         gWasMqttConnected = false;
-        Serial.printf("[MQTT] Desconectado (lastError=%d, returnCode=%d)\n",
-                      mqttEmqx.lastError(), mqttEmqx.returnCode());
+        Serial.printf("[MQTT] Desconectado (lastError=%d, returnCode=%d, uptime=%lus)\n",
+                      mqttEmqx.lastError(), mqttEmqx.returnCode(), millis() / 1000UL);
+        tlsEmqx.stop();
       }
       xSemaphoreTake(stateMutex, portMAX_DELAY);
       if (gStatus.alert_dirty && gStatus.pending_alert.used) {
@@ -395,6 +397,8 @@ void taskMqttComms(void* pvParameters) {
         gStatus.alert_dirty = false;
       }
       xSemaphoreGive(stateMutex);
+
+      ensureMqttConnected();
     }
 
     vTaskDelay(pdMS_TO_TICKS(50));
