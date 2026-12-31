@@ -1,0 +1,4 @@
+Wokwi project template for ESP32-Console (HMI) - Comedero IoT SCF26 G8
+
+Import esp32-console.ino, diagram.json, libraries.txt and a local config.h
+(copied from config.ejemplo.h with a unique EMQX_CLIENT_ID) on https://wokwi.com
