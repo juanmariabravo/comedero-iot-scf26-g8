@@ -143,6 +143,8 @@ unsigned long gLastBtnAcceptedMs   = 0UL;
 unsigned long gLastMqttAttemptMs   = 0UL;
 unsigned long gLastAlarmReminderMs = 0UL;
 bool          gConfigError         = false;
+bool          gWasMqttConnected    = false;
+bool          gJustReconnected     = false;
 
 // Estado del debounce del pulsador FEED
 bool          gBtnLastRaw      = HIGH;
@@ -312,16 +314,19 @@ static void handleStatusMessage(const String& payload) {
       gLastAlarmReminderMs = millis();
       playBuzzerPattern(PATTERN_OFFLINE);
       Serial.printf("[STATUS] ALERTA COMEDERO OFFLINE (motivo=%s)\n", gFeeder.offlineReason);
+    } else if (gJustReconnected) {
+      Serial.printf("[STATUS] Comedero sigue OFFLINE (retain, motivo=%s)\n", gFeeder.offlineReason);
     }
   } else {
     gFeeder.offlineReason[0] = '\0';
     if (wasKnown && !wasOnline) {
       playBuzzerPattern(PATTERN_RECOVERED);
       Serial.println("[STATUS] Comedero reconectado ONLINE.");
-    } else if (!wasKnown) {
+    } else if (!wasKnown || gJustReconnected) {
       Serial.println("[STATUS] Comedero ONLINE (retain/inicial).");
     }
   }
+  gJustReconnected = false;
 }
 
 static void handleTelemetryMessage(const String& payload) {
@@ -352,9 +357,10 @@ static void handleTelemetryMessage(const String& payload) {
                 gFeeder.tolva_pct, gFeeder.estado, gFeeder.ultima_disp,
                 gFeeder.last_cmd_id, gFeeder.ts);
 
-  // Limpiar alerta activa si el Feeder confirma recuperación a ESPERA sin rechazo
+  // Limpiar alerta activa si el Feeder confirma recuperación a ESPERA (OK, reinicio NONE o tolva repuesta >= 15%)
   if (strcmp(gFeeder.estado, "ESPERA") == 0) {
     if (strcmp(gFeeder.ultima_disp, "OK") == 0 ||
+        strcmp(gFeeder.ultima_disp, "NONE") == 0 ||
         (gAlert.active && strcmp(gAlert.tipo, "SIN_PIENSO") == 0 && gFeeder.tolva_pct >= 15)) {
       gAlert.active = false;
     }
@@ -423,6 +429,7 @@ static void handleAlertMessage(const String& payload) {
   }
 
   gPending.waitingAck  = false;
+  gTrackedCmdId[0]     = '\0';
   gLastAlarmReminderMs = millis();
 
   if (strcmp(gAlert.severidad, "CRITICA") == 0 || strcmp(gAlert.tipo, "ATASCO") == 0) {
@@ -458,7 +465,13 @@ static void publishFeedCommand() {
     return;
   }
 
-  if (gFeeder.statusKnown && !gFeeder.online) {
+  if (!gFeeder.statusKnown) {
+    Serial.println("[BTN] Esperando estado ONLINE del comedero antes de enviar FEED.");
+    playBuzzerPattern(PATTERN_BLOCKED);
+    return;
+  }
+
+  if (!gFeeder.online) {
     Serial.println("[BTN] COMEDERO OFFLINE (LWT): orden FEED bloqueada.");
     playBuzzerPattern(PATTERN_BLOCKED);
     return;
@@ -586,12 +599,16 @@ static void ensureNetworkAndMqtt() {
                   EMQX_HOST, EMQX_PORT, EMQX_CLIENT_ID);
 
     // Al suscribirse, EMQX entrega inmediatamente los mensajes retained de status y telemetry
-    mqttEmqx.subscribe(TOPIC_STATUS, 1);
-    mqttEmqx.subscribe(TOPIC_TELEMETRY, 1);
-    mqttEmqx.subscribe(TOPIC_ALERTS, 1);
-    Serial.println("[MQTT] Suscrito a status, telemetry y alerts (QoS 1).");
+    gJustReconnected = true;
+    bool okStatus = mqttEmqx.subscribe(TOPIC_STATUS, 1);
+    bool okTel    = mqttEmqx.subscribe(TOPIC_TELEMETRY, 1);
+    bool okAlerts = mqttEmqx.subscribe(TOPIC_ALERTS, 1);
+    Serial.printf("[MQTT] Suscripciones QoS1 -> status=%d telemetry=%d alerts=%d\n",
+                  okStatus, okTel, okAlerts);
+    gWasMqttConnected = true;
   } else {
-    Serial.printf("[MQTT] Reintento fallido (error=%d)\n", mqttEmqx.lastError());
+    Serial.printf("[MQTT] Reintento fallido (lastError=%d, returnCode=%d)\n",
+                  mqttEmqx.lastError(), mqttEmqx.returnCode());
   }
 }
 
@@ -727,7 +744,10 @@ void setup() {
   }
 
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   mqttEmqx.begin(EMQX_HOST, EMQX_PORT, tlsEmqx);
+  // keepAlive=60s (tolerante a la velocidad <100% de Wokwi), cleanSession=true, timeout=5000ms (TLS)
+  mqttEmqx.setOptions(60, true, 5000);
   mqttEmqx.onMessage(onMqttMessage);
 }
 
@@ -736,6 +756,10 @@ void loop() {
 
   if (mqttEmqx.connected()) {
     mqttEmqx.loop();
+  } else if (gWasMqttConnected) {
+    gWasMqttConnected = false;
+    Serial.printf("[MQTT] Desconectado (lastError=%d, returnCode=%d)\n",
+                  mqttEmqx.lastError(), mqttEmqx.returnCode());
   }
 
   updateFeedButton();
