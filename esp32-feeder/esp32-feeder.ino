@@ -1,5 +1,11 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp32-hal-cpu.h>
+
+// M4: configuración de ahorro energético.
+constexpr bool M4_WIFI_SLEEP = true;
+constexpr uint32_t M4_CPU_MHZ = 80;
 #include <WiFiClientSecure.h>
 #include <MQTT.h>
 #include <ESP32Servo.h>
@@ -182,6 +188,24 @@ static void ensureMqttConnected() {
   }
   gLastMqttAttemptMs = now;
 
+  // M4: diagnóstico del ahorro Wi-Fi tras la asociación al AP.
+  const wifi_ps_type_t requestedPs =
+      M4_WIFI_SLEEP ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
+
+  wifi_ps_type_t beforePs = WIFI_PS_NONE;
+  wifi_ps_type_t afterPs = WIFI_PS_NONE;
+
+  const esp_err_t beforeErr = esp_wifi_get_ps(&beforePs);
+  const esp_err_t setErr = esp_wifi_set_ps(requestedPs);
+  const esp_err_t afterErr = esp_wifi_get_ps(&afterPs);
+
+  Serial.printf(
+      "[ENERGY] Arduino=%d solicitado=%d antes=%d errAntes=%d "
+      "errSet=%d despues=%d errDespues=%d\n",
+      (int)WiFi.getSleep(), (int)requestedPs,
+      (int)beforePs, (int)beforeErr,
+      (int)setErr, (int)afterPs, (int)afterErr);
+
   if (ALLOW_INSECURE_TLS_FOR_SIM || strstr(EMQX_ROOT_CA, "PLACEHOLDER_") != nullptr) {
     tlsEmqx.setInsecure();
   } else {
@@ -191,6 +215,18 @@ static void ensureMqttConnected() {
   mqttEmqx.setWill(TOPIC_STATUS, "{\"online\":false,\"motivo\":\"LWT_TIMEOUT\"}", true, 1);
 
   if (mqttEmqx.connect(EMQX_CLIENT_ID, EMQX_USER, EMQX_PASS)) {
+    wifi_ps_type_t ps = WIFI_PS_NONE;
+    const esp_err_t psErr = esp_wifi_get_ps(&ps);
+
+    Serial.printf("[ENERGY] CPU configurada=%lu MHz\n",
+                  (unsigned long)getCpuFrequencyMhz());
+
+    if (psErr == ESP_OK) {
+      Serial.printf("[ENERGY] WiFi power-save=%d\n", (int)ps);
+    } else {
+      Serial.printf("[ENERGY] Error al consultar WiFi PS: %d\n",
+                    (int)psErr);
+    }
     Serial.printf("[MQTT] Conectado a EMQX Cloud Serverless como %s.\n", EMQX_CLIENT_ID);
     bool okStatus = mqttEmqx.publish(TOPIC_STATUS, "{\"online\":true}", true, 1);
     bool okSub    = mqttEmqx.subscribe(TOPIC_CMD, 1);
@@ -350,7 +386,9 @@ void taskControlFSM(void* pvParameters) {
 void taskMqttComms(void* pvParameters) {
   (void)pvParameters;
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  const bool sleepOk = WiFi.setSleep(M4_WIFI_SLEEP);
+  Serial.printf("[ENERGY] WiFi sleep solicitado=%d resultado=%d\n",
+                M4_WIFI_SLEEP, sleepOk);
 
   mqttEmqx.begin(EMQX_HOST, EMQX_PORT, tlsEmqx);
   // keepAlive=60s (tolerante a Wokwi), cleanSession=true, timeout=5000ms (TLS/QoS 1)
@@ -406,7 +444,11 @@ void taskMqttComms(void* pvParameters) {
 }
 
 void setup() {
+  const bool cpuOk = setCpuFrequencyMhz(M4_CPU_MHZ);
   Serial.begin(115200);
+  Serial.printf("[ENERGY] CPU solicitada=%lu MHz resultado=%d efectiva=%lu MHz\n",
+                (unsigned long)M4_CPU_MHZ, cpuOk,
+                (unsigned long)getCpuFrequencyMhz());
   Serial.println("\n=== Iniciando ESP32-Feeder (Control + FreeRTOS) ===");
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
